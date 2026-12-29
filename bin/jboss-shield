@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# =============================================================================
+# jboss-shield - CLI de conveniencia
+#   build    : aplica o hardening sobre uma imagem base ja construida (suja)
+#   dockerfile: gera um Dockerfile concreto para a base escolhida
+#   inspect  : mostra USER, JBOSS_HOME e versao detectados na imagem base
+# =============================================================================
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SELF_DIR/.." && pwd)"
+ENGINE="${SHIELD_ENGINE:-}"
+if [[ -z "$ENGINE" ]]; then
+  if command -v docker >/dev/null 2>&1; then ENGINE=docker
+  elif command -v podman >/dev/null 2>&1; then ENGINE=podman
+  else echo "ERRO: docker/podman nao encontrado" >&2; exit 1; fi
+fi
+
+die() { echo "jboss-shield: $*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Uso: jboss-shield <comando> [opcoes]
+
+build -i <imagem-base> -t <imagem-destino> [-p baseline|strict|none] [-m "mod1,mod2"]
+      [--allow-root-runtime] [--no-migrate-exploded] [--engine docker|podman] [-- <extra build args>]
+
+dockerfile -i <imagem-base> [-p baseline|strict] [-m "mod1,mod2"] > Dockerfile.hardened
+      (gera Dockerfile concreto; o contexto de build deve conter o diretorio hardening/)
+
+inspect -i <imagem-base>
+
+Variaveis: SHIELD_ENGINE (docker|podman), SHIELD_CTX_DIR (default: raiz do repo)
+EOF
+}
+
+cmd="${1:-help}"
+[[ $# -gt 0 ]] && shift
+
+# -----------------------------------------------------------------------------
+# Metadados da imagem base
+# -----------------------------------------------------------------------------
+base_user() {
+  "${ENGINE}" image inspect "$1" --format '{{.Config.User}}' 2>/dev/null | head -n 1
+}
+base_env() {
+  "${ENGINE}" image inspect "$1" --format '{{.Config.Env}}' 2>/dev/null | head -n 1
+}
+base_jboss_home() {
+  local envs val
+  envs="$(base_env "$1")"
+  val="$(printf '%s' "$envs" | tr ' ' '\n' | grep '^JBOSS_HOME=' | head -n 1 | cut -d= -f2- || true)"
+  printf '%s' "$val"
+}
+ensure_local_with_ref() {
+  if ! "${ENGINE}" image inspect "$1" >/dev/null 2>&1; then
+    echo "jboss-shield: imagem '$1' nao esta local no engine '$ENGINE'." >&2
+    echo "  A esteira deve deixar a imagem 'suja' disponivel localmente (ex.: docker build/load) antes do hardening." >&2
+    echo "  Para puxar do registry: $ENGINE pull '$1'" >&2
+    exit 1
+  fi
+}
+
+# -----------------------------------------------------------------------------
+# build
+# -----------------------------------------------------------------------------
+cmd_build() {
+  local base="" tag="" profile="baseline" modules="" allow_root=0
+  local migrate=1 jbh="" user_spec="" extra=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -i|--image)   base="$2"; shift 2 ;;
+      -t|--tag)     tag="$2"; shift 2 ;;
+      -p|--profile) profile="$2"; shift 2 ;;
+      -m|--modules) modules="$2"; shift 2 ;;
+      --allow-root-runtime) allow_root=1; shift ;;
+      --no-migrate-exploded) migrate=0; shift ;;
+      --engine)     ENGINE="$2"; shift 2 ;;
+      -h|--help)    usage; exit 0 ;;
+      --)           shift; extra+=("$@"); break ;;
+      *) die "opcao desconhecida: $1" ;;
+    esac
+  done
+  [[ -n "$base" ]] || die "informe a imagem base com -i <imagem>"
+  [[ -n "$tag"  ]] || die "informe a imagem destino com -t <imagem>"
+  ensure_local_with_ref "$base"
+
+  user_spec="$(base_user "$base")"
+  if [[ -z "$user_spec" ]]; then
+    user_spec="root"
+    echo "jboss-shield: AVISO: imagem base roda como root; o lock de filesystem nao protege contra o proprio processo." >&2
+  fi
+  jbh="$(base_jboss_home "$base")"
+
+  local ctx="${SHIELD_CTX_DIR:-$ROOT_DIR}"
+  local args=(build -f "$ROOT_DIR/hardening/Dockerfile" -t "$tag"
+    --build-arg "BASE_IMAGE=$base"
+    --build-arg "SHIELD_BASE_IMAGE=$base"
+    --build-arg "SHIELD_RUNTIME_USER=$user_spec"
+    --build-arg "SHIELD_PROFILE=$profile"
+    --build-arg "SHIELD_ALLOW_ROOT_RUNTIME=$allow_root"
+    --build-arg "SHIELD_MIGRATE_EXPLODED=$migrate")
+  [[ -n "$modules" ]] && args+=(--build-arg "SHIELD_MODULES=$modules")
+  [[ -n "$jbh" ]] && args+=(--build-arg "SHIELD_JBOSS_HOME_ARG=$jbh")
+  args+=("${extra[@]}" "$ctx")
+
+  echo "jboss-shield: base=$base (USER=$user_spec JBOSS_HOME=${jbh:-auto}) profile=$profile" >&2
+  "$ENGINE" "${args[@]}"
+}
+
+# -----------------------------------------------------------------------------
+# dockerfile
+# -----------------------------------------------------------------------------
+cmd_dockerfile() {
+  local base="" profile="baseline" modules="" allow_root=0 migrate=1
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -i|--image)   base="$2"; shift 2 ;;
+      -p|--profile) profile="$2"; shift 2 ;;
+      -m|--modules) modules="$2"; shift 2 ;;
+      --allow-root-runtime) allow_root=1; shift ;;
+      --no-migrate-exploded) migrate=0; shift ;;
+      --engine)     ENGINE="$2"; shift 2 ;;
+      -h|--help)    usage; exit 0 ;;
+      *) die "opcao desconhecida: $1" ;;
+    esac
+  done
+  [[ -n "$base" ]] || die "informe a imagem base com -i <imagem>"
+  ensure_local_with_ref "$base"
+  local user_spec jbh; user_spec="$(base_user "$base")"; [[ -n "$user_spec" ]] || user_spec=root
+  jbh="$(base_jboss_home "$base")"
+
+  cat <<EOF
+# Gerado por jboss-shield (${profile}) - Dockerfile de hardening pos-build
+# Contexto de build: diretorio que contem hardening/ (este repositorio)
+FROM ${base}
+USER root
+COPY hardening/ /opt/jboss-shield/
+RUN chmod +x /opt/jboss-shield/apply.sh /opt/jboss-shield/modules/*.sh \\
+ && SHIELD_BASE_IMAGE=${base} \\
+    SHIELD_RUNTIME_USER=${user_spec} \\
+    SHIELD_JBOSS_HOME_ARG=${jbh} \\
+    SHIELD_PROFILE=${profile} \\
+    SHIELD_MODULES=${modules} \\
+    SHIELD_ALLOW_ROOT_RUNTIME=${allow_root} \\
+    SHIELD_MIGRATE_EXPLODED=${migrate} \\
+    /opt/jboss-shield/apply.sh --require-runtime-user \\
+ && cat /opt/jboss-shield/manifest.txt
+USER ${user_spec}
+EOF
+}
+
+# -----------------------------------------------------------------------------
+# inspect
+# -----------------------------------------------------------------------------
+cmd_inspect() {
+  local base=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -i|--image) base="$2"; shift 2 ;;
+      --engine)   ENGINE="$2"; shift 2 ;;
+      -h|--help)  usage; exit 0 ;;
+      *) die "opcao desconhecida: $1" ;;
+    esac
+  done
+  [[ -n "$base" ]] || die "informe a imagem base com -i <imagem>"
+  ensure_local_with_ref "$base"
+  local u j
+  u="$(base_user "$base")"
+  j="$(base_jboss_home "$base")"
+  echo "image=$base"
+  echo "user=$u"
+  echo "jboss_home=$j"
+}
+
+case "$cmd" in
+  build)       cmd_build "$@" ;;
+  dockerfile)  cmd_dockerfile "$@" ;;
+  inspect)     cmd_inspect "$@" ;;
+  -h|--help|help) usage ;;
+  *) usage; exit 2 ;;
+esac
